@@ -2,54 +2,110 @@
 import csv
 import os
 import time
-import json
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, TimeoutError
 
-HOSPITALS_CSV = "hospitals.csv"
+HOSPITALS_CSV = "hospitals.csv"    # input CSV; header: name,state
 RESULTS_CSV = "results.csv"
 DOWNLOAD_DIR = "downloaded_files"
 
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 
-def intercept_search_api(page, hospital_name):
+def click_state_on_map(page, state_code):
+    """Click a state on the SVG map; fallback to first state."""
+    page.wait_for_selector("svg.us-state-map .state", timeout=15000)
+    sel = f'svg.us-state-map .state[data-name="{state_code}"]'
+    loc = page.locator(sel)
+    if loc.count() > 0:
+        loc.first.click()
+        return True
+    # fallback
+    page.locator("svg.us-state-map .state").first.click()
+    return True
+
+
+def stable_select_option(page, selector, value, retries=8, delay=0.3):
+    """Try selecting dropdown option several times."""
+    for _ in range(retries):
+        try:
+            page.locator(selector).select_option(value)
+            return True
+        except:
+            time.sleep(delay)
+    return False
+
+
+def reliable_click_submit(page):
+    """Very reliable submit click."""
+    selector = "button.search-button2"
+    btn = page.locator(selector)
+
+    try:
+        btn.click()
+        return
+    except:
+        pass
+
+    try:
+        btn.click(force=True)
+        return
+    except:
+        pass
+
+    page.eval_on_selector(selector, "el => el.click()")
+
+
+def remove_default_results(page):
+    """Remove the default Alabama (or other state) results list."""
+    page.evaluate("""
+        const el = document.querySelector('section.section-state-results');
+        if (el) el.remove();
+    """)
+
+
+def capture_search_result_link(page, timeout_s=3):
     """
-    Captures the backend API response that contains
-    correct hospital search results and file URLs.
+    Capture the real search results inside `section.section-search-results`.
+    This avoids fallback lists replacing the flashed results.
     """
 
-    result = {"files": [], "found": False}
+    # Ensure search results container is present
+    try:
+        page.wait_for_selector("section.section-search-results", timeout=8000)
+    except TimeoutError:
+        return None
 
-    def handle_response(response):
-        url = response.url.lower()
+    start = time.time()
 
-        # Identify API endpoint used by the website
-        if "hospitalpricingfiles" in url and ("search" in url or "hospital" in url):
-            try:
-                data = response.json()
+    while time.time() - start < timeout_s:
 
-                # Data is a list of hospital entries
-                for item in data:
-                    if hospital_name.lower() in item.get("name", "").lower():
-                        result["found"] = True
-                        result["files"] = item.get("files", [])
-            except:
-                pass
+        # Only search inside correct container
+        container = page.locator("section.section-search-results")
 
-    page.on("response", handle_response)
-    return result
+        locator = container.locator("text=Price Transparency File").locator(
+            "xpath=ancestor::div[1]//a"
+        )
+
+        if locator.count() > 0:
+            return locator.last
+
+        time.sleep(0.03)
+
+    return None
 
 
 def main():
+    # Load hospitals
     hospitals = []
     with open(HOSPITALS_CSV, newline="", encoding="utf-8") as f:
         rd = csv.DictReader(f)
         for row in rd:
             hospitals.append({
-                "name": (row.get("name") or "").strip(),
-                "state": (row.get("state") or "").strip()
+                "name": (row.get("name") or row.get("hospital") or "").strip(),
+                "state": (row.get("state") or "").strip().upper()
             })
 
+    # Prepare results file
     new_file = not os.path.exists(RESULTS_CSV)
     rf = open(RESULTS_CSV, "a", newline="", encoding="utf-8")
     writer = csv.writer(rf)
@@ -62,61 +118,78 @@ def main():
         page = context.new_page()
 
         for h in hospitals:
-            name = h["name"]
-            state = h["state"]
+            hospital_name = h["name"]
+            state_code = h["state"]
+            print(f"\n=== Processing: {hospital_name} — {state_code} ===")
 
-            print(f"\n=== Processing: {name} ({state}) ===")
+            try:
+                # Step 1: load page
+                page.goto("https://hospitalpricingfiles.org/")
+                page.wait_for_load_state("networkidle")
 
-            page.goto("https://hospitalpricingfiles.org/")
-            page.wait_for_load_state("load")
+                # Step 2: click state on map
+                if not click_state_on_map(page, state_code):
+                    writer.writerow([hospital_name, state_code, "failed_map_click", ""])
+                    rf.flush()
+                    continue
 
-            # API interceptor
-            api_data = intercept_search_api(page, name)
+                # Step 3: wait for input
+                try:
+                    page.wait_for_selector("input#search", timeout=15000)
+                except TimeoutError:
+                    writer.writerow([hospital_name, state_code, "no_search_ui", ""])
+                    rf.flush()
+                    continue
 
-            # Fill search UI
-            page.fill("input#search", name)
-            page.select_option("select[name='states']", state)
+                # page.fill("input#search", "")
+                page.fill("input#search", hospital_name)
 
-            # Click search (JS fallback)
-            page.eval_on_selector("button.search-button2", "el => el.click()")
+                # Step 4: select state dropdown
+                if not stable_select_option(page, "select[name='states']", state_code):
+                    writer.writerow([hospital_name, state_code, "dropdown_failed", ""])
+                    rf.flush()
+                    continue
 
-            # Wait for network to complete
-            time.sleep(2)
+                # Step 5: click submit
+                reliable_click_submit(page)
 
-            if not api_data["found"]:
-                print("  No matching result returned by API.")
-                writer.writerow([name, state, "no_results", ""])
+                # Step 6: remove old fallback result list
+                remove_default_results(page)
+
+                # Step 7: capture fresh results
+                link = capture_search_result_link(page, timeout_s=0.8)
+
+                if not link:
+                    print("  No fresh search results captured.")
+                    writer.writerow([hospital_name, state_code, "no_results", ""])
+                    rf.flush()
+                    continue
+
+                # Step 8: download file
+                try:
+                    with page.expect_download() as dl_info:
+                        link.click()
+
+                    dl = dl_info.value
+                    suggested = dl.suggested_filename or f"{hospital_name}.dat"
+                    save_path = os.path.join(DOWNLOAD_DIR, suggested)
+                    dl.save_as(save_path)
+
+                    print(f"  SUCCESS: Downloaded -> {save_path}")
+                    writer.writerow([hospital_name, state_code, "success", save_path])
+                    rf.flush()
+
+                except Exception as e:
+                    print(f"  ERROR during download: {e}")
+                    writer.writerow([hospital_name, state_code, "download_failed", ""])
+                    rf.flush()
+                    continue
+
+            except Exception as e:
+                print(f"  FATAL ERROR: {e}")
+                writer.writerow([hospital_name, state_code, "fatal_error", ""])
                 rf.flush()
                 continue
-
-            files = api_data["files"]
-            if not files:
-                print("  No Price Transparency Files in API result.")
-                writer.writerow([name, state, "no_files", ""])
-                rf.flush()
-                continue
-
-            # API contains real download URLs
-            file_url = files[0].get("url") or files[0].get("download_url")
-
-            if not file_url:
-                print("  API did not return a file URL.")
-                writer.writerow([name, state, "no_file_url", ""])
-                rf.flush()
-                continue
-
-            # Download file using Playwright
-            with context.expect_download() as dl_info:
-                page.evaluate(f"window.open('{file_url}', '_self');")
-
-            dl = dl_info.value
-            filename = dl.suggested_filename or (name + ".csv")
-            save_path = os.path.join(DOWNLOAD_DIR, filename)
-            dl.save_as(save_path)
-
-            print("  SUCCESS:", save_path)
-            writer.writerow([name, state, "success", save_path])
-            rf.flush()
 
         browser.close()
         rf.close()
