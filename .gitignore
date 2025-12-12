@@ -1,0 +1,7 @@
+.venv
+__pycache__ 
+downloaded_files
+results.csv
+hospitals.csv
+logs/
+*.log
